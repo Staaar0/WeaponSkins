@@ -48,6 +48,9 @@ public static class EconAttributes
 		item.ItemIDHigh = (uint)(itemId >> 32);
 	}
 
+	public static bool IsCustom(CEconItemView item) =>
+		item.Handle != IntPtr.Zero && item.ItemID > 65536 && item.ItemID <= (ulong)Interlocked.Read(ref nextItemId);
+
 	public static void MarkCustom(CEconItemView item, ulong steamId)
 	{
 		if (item.Handle == IntPtr.Zero)

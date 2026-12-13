@@ -88,6 +88,47 @@ internal static class CatalogNames
 
 	public static bool IsStatTrak(JsonElement item) => ReadString(item, "id").EndsWith("_st", StringComparison.Ordinal);
 
+	public static void OnePerName<T>(List<T> paints, Func<T, string> name, Func<T, bool> legacy) where T : class
+	{
+		var shown = new HashSet<T>(paints.GroupBy(name).Select(group => group.FirstOrDefault(paint => !legacy(paint)) ?? group.First()),
+			ReferenceEqualityComparer.Instance);
+		paints.RemoveAll(paint => !shown.Contains(paint));
+	}
+
+	public static HashSet<int> HiddenPins(JsonElement items, PinLabels labels)
+	{
+		var hidden = new HashSet<int>();
+		var first = new Dictionary<(string Name, string Image), (int Id, bool Genuine)>();
+		foreach (var item in items.EnumerateArray())
+		{
+			if (!item.TryGetProperty("def_index", out var def) || !int.TryParse(def.GetString(), out var id))
+				continue;
+			var rarity = item.TryGetProperty("rarity", out var value) && value.ValueKind == JsonValueKind.Object ? ReadString(value, "id") : "";
+			if (rarity is "rarity_common" or "rarity_default")
+			{
+				hidden.Add(id);
+				continue;
+			}
+
+			var key = (labels.Name(item), ReadString(item, "image"));
+			var genuine = item.TryGetProperty("genuine", out var flag) && flag.ValueKind == JsonValueKind.True;
+			if (!first.TryGetValue(key, out var kept))
+			{
+				first[key] = (id, genuine);
+			}
+			else if (kept.Genuine && !genuine)
+			{
+				hidden.Add(kept.Id);
+				first[key] = (id, genuine);
+			}
+			else
+			{
+				hidden.Add(id);
+			}
+		}
+		return hidden;
+	}
+
 	public static string PinGroup(JsonElement item)
 	{
 		// The API keeps these type values the same in every language.

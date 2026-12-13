@@ -87,6 +87,9 @@ public sealed class WeaponApplier
 
 		if (isKnife)
 		{
+			if (side.Knife <= 0 && !EconAttributes.IsCustom(item))
+				return;
+
 			var knifeDef = side.Knife > 0 ? side.Knife : KnifeService.DefaultDef(player.Team);
 			if (defIndex != knifeDef)
 			{
@@ -121,7 +124,7 @@ public sealed class WeaponApplier
 			if (AlreadyCleared(player, weapon, defIndex, isKnife))
 				return;
 
-			if (entry != null)
+			if (entry != null && (isKnife || EconAttributes.IsCustom(item)))
 			{
 				item.AttributeList.Attributes.RemoveAll();
 				item.NetworkedDynamicAttributes.Attributes.RemoveAll();
@@ -450,7 +453,7 @@ public sealed class WeaponApplier
 			return defIndex;
 		if (chosenKnife > 0)
 			return chosenKnife;
-		return defIndex is 42 or 59 ? defIndex : KnifeService.DefaultDef(team);
+		return 0;
 	}
 
 	internal static bool CarriesOtherLook(SkinOwner skinned, ulong steamId, CsTeam team, bool isKnife,

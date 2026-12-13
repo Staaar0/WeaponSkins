@@ -256,6 +256,9 @@ public sealed class Events
 		int def;
 		if (KnifeService.IsKnifeClass(deathWeapon))
 		{
+			if (side.Knife <= 0)
+				return HookResult.Continue;
+
 			def = active is { IsValid: true } && KnifeService.IsKnifeClass(active.DesignerName)
 				? active.AttributeManager.Item.ItemDefinitionIndex
 				: side.Knife > 0 ? side.Knife : KnifeService.DefaultDef(attacker.Team);

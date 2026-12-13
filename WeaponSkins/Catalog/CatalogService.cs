@@ -348,6 +348,8 @@ public sealed class CatalogService
 			foreach (var (defIndex, list) in paints)
 				foreach (var paint in list)
 					index[(defIndex, paint.Paint)] = paint;
+			foreach (var list in paints.Values)
+				CatalogNames.OnePerName(list, paint => paint.Name, paint => paint.Legacy);
 
 			Paints = paints;
 			data.PaintIndex = index;
@@ -529,6 +531,7 @@ public sealed class CatalogService
 		{
 			var pins = new List<PinDef>();
 			var labels = new CatalogNames.PinLabels(doc.RootElement);
+			var hidden = CatalogNames.HiddenPins(doc.RootElement, labels);
 
 			foreach (var item in doc.RootElement.EnumerateArray())
 			{
@@ -539,6 +542,7 @@ public sealed class CatalogService
 			}
 
 			pins.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
+			pins.RemoveAll(pin => hidden.Contains(pin.Id));
 
 			var groups = new Dictionary<string, List<PinDef>>();
 			foreach (var pin in pins)

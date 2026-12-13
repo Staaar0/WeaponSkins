@@ -69,9 +69,11 @@ public sealed class CatalogService : IDisposable
         ParseCharms(charms.RootElement);
     }
 
+    private IReadOnlyDictionary<int, List<PaintDef>> allPaints = new Dictionary<int, List<PaintDef>>();
+
     public PaintDef? FindPaint(int defIndex, int paint)
     {
-        return Paints.TryGetValue(defIndex, out var list) ? list.FirstOrDefault(item => item.Paint == paint) : null;
+        return allPaints.TryGetValue(defIndex, out var list) ? list.FirstOrDefault(item => item.Paint == paint) : null;
     }
 
     public WeaponDef? FindWeapon(string value)
@@ -260,6 +262,7 @@ public sealed class CatalogService : IDisposable
         var weaponImages = WeaponImages.ToDictionary();
         var paints = new Dictionary<int, List<PaintDef>>();
         var seen = new HashSet<(int, int)>();
+        var legacy = new HashSet<(int, int)>();
         var weapons = new Dictionary<int, (string Name, string Category)>();
         var knives = new Dictionary<int, string>();
         var gloves = new Dictionary<int, string>();
@@ -314,6 +317,8 @@ public sealed class CatalogService : IDisposable
             var displayName = ReadString(skin, "name") + " [" + paint + "]";
             list.Add(new PaintDef(paint, paintName, minFloat, maxFloat, image,
                 displayName, RarityValue(skin, "name"), RarityValue(skin, "color")));
+            if (skin.TryGetProperty("legacy_model", out var legacyModel) && legacyModel.ValueKind == JsonValueKind.True)
+                legacy.Add((defIndex, paint));
 
             switch (category)
             {
@@ -341,6 +346,9 @@ public sealed class CatalogService : IDisposable
             list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
         foreach (var def in paints.Keys.ToArray())
             paints[def] = paints[def].OrderByDescending(x => RarityRank(x.RarityColor)).ToList();
+        allPaints = paints.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
+        foreach (var (defIndex, list) in paints)
+            CatalogNames.OnePerName(list, item => item.Name, item => legacy.Contains((defIndex, item.Paint)));
         WeaponImages = weaponImages;
 
         var order = new[] { "Rifles", "Pistols", "SMGs", "Heavy", "Snipers", "Other" };
@@ -415,9 +423,10 @@ public sealed class CatalogService : IDisposable
     {
         var list = new List<PinDef>();
         var labels = new CatalogNames.PinLabels(root);
+        var hidden = CatalogNames.HiddenPins(root, labels);
         foreach (var item in root.EnumerateArray())
         {
-            if (!item.TryGetProperty("def_index", out var def) || !int.TryParse(def.GetString(), out var id))
+            if (!item.TryGetProperty("def_index", out var def) || !int.TryParse(def.GetString(), out var id) || hidden.Contains(id))
                 continue;
             list.Add(new PinDef(id, labels.Name(item), CatalogNames.PinGroup(item), ReadString(item, "image")));
         }
