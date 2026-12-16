@@ -146,6 +146,13 @@ public sealed partial class BotApp
 	{
 		if (message.Severity is LogSeverity.Info or LogSeverity.Verbose or LogSeverity.Debug)
 			return Task.CompletedTask;
+		if (message.Severity == LogSeverity.Warning && message.Source == "Gateway" &&
+			message.Exception is System.Net.WebSockets.WebSocketException
+			{
+				WebSocketErrorCode: System.Net.WebSockets.WebSocketError.ConnectionClosedPrematurely,
+				InnerException: System.Net.WebSockets.WebSocketException { WebSocketErrorCode: System.Net.WebSockets.WebSocketError.ConnectionClosedPrematurely }
+			})
+			return Task.CompletedTask;
 
 		var level = message.Severity switch
 		{

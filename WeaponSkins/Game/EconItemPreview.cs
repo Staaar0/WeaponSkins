@@ -46,6 +46,12 @@ public sealed class EconItemPreview
 		if (string.IsNullOrWhiteSpace(input) || input.Length > MaximumInputLength)
 			return false;
 
+		if (TryParseNumbers(input, out var numbers))
+		{
+			item = numbers;
+			return true;
+		}
+
 		var hex = ExtractHex(input);
 		if (hex == null || hex.Length < 12 || hex.Length % 2 != 0)
 			return false;
@@ -85,6 +91,18 @@ public sealed class EconItemPreview
 		{
 			return false;
 		}
+	}
+
+	private static bool TryParseNumbers(string input, out EconItemPreview item)
+	{
+		item = new EconItemPreview();
+		var parts = input.Trim().Trim('"', '\'').Split(' ', StringSplitOptions.RemoveEmptyEntries);
+		return parts.Length == 4 &&
+			int.TryParse(parts[0], out item.DefIndex) && item.DefIndex is > 0 and <= ushort.MaxValue &&
+			int.TryParse(parts[1], out item.PaintIndex) && item.PaintIndex >= 0 &&
+			int.TryParse(parts[2], out item.PaintSeed) && CosmeticRules.IsValidSeed(item.PaintSeed) &&
+			float.TryParse(parts[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out item.PaintWear) &&
+			CosmeticRules.IsValidWear(item.PaintWear);
 	}
 
 	private static string? ExtractHex(string input)
