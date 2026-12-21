@@ -25,6 +25,7 @@ public static class WeaponSkinsApi
 	private static readonly object sync = new();
 	private static readonly List<Action<ulong>> listeners = [];
 	private static readonly Dictionary<ulong, DateTime> agentChange = [];
+	private static DateTime nextAgentCleanup;
 	private static Func<CCSPlayerController, string, bool>? externalMenu;
 	private static PlayerCache? hookedCache;
 	private static CatalogService? hookedCatalog;
@@ -211,7 +212,9 @@ public static class WeaponSkinsApi
 	/// { stamp, names:{def:name}, weapons:[{d,n,c}], paints:{def:[{p,n,mn,mx,l}]}, knives:[{d,n}], gloves:[{d,n}],
 	///   agents:[{m,n,t,f}], music:[{i,n}], pins:[{i,n,g}], stickers:[{i,n,k,e,v}], charms:[{i,n}] }.
 	/// </summary>
-	public static string? CatalogJson()
+	public static string? CatalogJson() => CatalogUtf8() is { } bytes ? Encoding.UTF8.GetString(bytes.Span) : null;
+
+	public static ReadOnlyMemory<byte>? CatalogUtf8()
 	{
 		var plugin = Plugin;
 		var catalog = plugin?.Catalog;
@@ -219,8 +222,8 @@ public static class WeaponSkinsApi
 			return null;
 
 		Hook();
-		using var stream = new MemoryStream(1 << 20);
-		using (var w = new Utf8JsonWriter(stream))
+		var buffer = new System.Buffers.ArrayBufferWriter<byte>(1400000);
+		using (var w = new Utf8JsonWriter(buffer))
 		{
 			w.WriteStartObject();
 			w.WriteNumber("stamp", catalogStamp);
@@ -347,7 +350,7 @@ public static class WeaponSkinsApi
 			w.WriteEndObject();
 		}
 
-		return Encoding.UTF8.GetString(stream.ToArray());
+		return buffer.WrittenMemory;
 	}
 
 	// ------------------------------------------------------------------ loadout
@@ -375,7 +378,7 @@ public static class WeaponSkinsApi
 			w.WriteEndObject();
 		}
 
-		return Encoding.UTF8.GetString(stream.ToArray());
+		return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
 	}
 
 	private static void WriteTeam(Utf8JsonWriter w, string name, TeamLoadout side)
@@ -619,15 +622,26 @@ public static class WeaponSkinsApi
 		}
 
 		var cooldown = plugin.Config.Agents.ChangeCooldown;
-		lock (sync)
+		if (cooldown > 0)
 		{
-			if (cooldown > 0 && agentChange.TryGetValue(player.SteamID, out var last))
+			lock (sync)
 			{
-				var left = cooldown - (int)(DateTime.UtcNow - last).TotalSeconds;
-				if (left > 0)
-					return "agent_cooldown:" + left.ToString(CultureInfo.InvariantCulture);
+				var now = DateTime.UtcNow;
+				if (now >= nextAgentCleanup)
+				{
+					foreach (var (id, time) in agentChange)
+						if ((now - time).TotalSeconds >= cooldown)
+							agentChange.Remove(id);
+					nextAgentCleanup = now.AddMinutes(1);
+				}
+				if (agentChange.TryGetValue(player.SteamID, out var last))
+				{
+					var left = cooldown - (int)(now - last).TotalSeconds;
+					if (left > 0)
+						return "agent_cooldown:" + left.ToString(CultureInfo.InvariantCulture);
+				}
+				agentChange[player.SteamID] = now;
 			}
-			agentChange[player.SteamID] = DateTime.UtcNow;
 		}
 
 		var applyNow = false;

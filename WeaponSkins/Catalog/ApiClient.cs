@@ -31,10 +31,21 @@ public sealed class ApiClient : IDisposable
 
 	public async Task<JsonDocument> Fetch(string file, CancellationToken cancellationToken = default)
 	{
+		JsonDocument? document = null;
+		await Fetch(file, async (stream, ct) =>
+		{
+			document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+		}, cancellationToken);
+		return document!;
+	}
+
+	internal async Task Fetch(string file, Func<Stream, CancellationToken, Task> read, CancellationToken cancellationToken)
+	{
 		if (dataDirectory != null)
 		{
 			await using var local = File.OpenRead(Path.Combine(dataDirectory, $"{file}.json"));
-			return await JsonDocument.ParseAsync(local, cancellationToken: cancellationToken);
+			await read(local, cancellationToken);
+			return;
 		}
 
 		// Keep the timeout active while reading and parsing the response.
@@ -44,7 +55,7 @@ public sealed class ApiClient : IDisposable
 			HttpCompletionOption.ResponseHeadersRead, deadline.Token);
 		response.EnsureSuccessStatusCode();
 		await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
-		return await JsonDocument.ParseAsync(stream, cancellationToken: deadline.Token);
+		await read(stream, deadline.Token);
 	}
 
 	public void Dispose()

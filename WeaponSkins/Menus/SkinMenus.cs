@@ -963,7 +963,7 @@ public sealed class SkinMenus
 			stickerPrewarmTask = Task.Run(() =>
 			{
 				var items = BuildStickerItems(stickers);
-				var browser = BuildStickerBrowser(stickers);
+				var browser = BuildStickerBrowser(stickers, items);
 				lock (stickerCacheSync)
 				{
 					if (stickerCacheGeneration != generation)
@@ -1013,7 +1013,7 @@ public sealed class SkinMenus
 
 		var stickers = plugin.Config.Stickers.Enabled ? Catalog.Stickers : [];
 		var preparedStickers = stickers.Count > 0 ? BuildStickerItems(stickers) : null;
-		var preparedBrowser = stickers.Count > 0 ? BuildStickerBrowser(stickers) : null;
+		var preparedBrowser = preparedStickers != null ? BuildStickerBrowser(stickers, preparedStickers) : null;
 
 		return () =>
 		{
@@ -1059,17 +1059,18 @@ public sealed class SkinMenus
 		return items;
 	}
 
-	private StickerBrowser BuildStickerBrowser(IReadOnlyList<StickerDef> stickers)
+	private StickerBrowser BuildStickerBrowser(IReadOnlyList<StickerDef> stickers, List<MenuItem> items)
 	{
 		var browser = new StickerBrowser();
 		var bySource = new Dictionary<string, List<StickerMenuEntry>>();
 
-		foreach (var sticker in stickers)
+		for (var i = 0; i < stickers.Count; i++)
 		{
+			var sticker = stickers[i];
 			var source = GetStickerSource(sticker);
 			var entry = new StickerMenuEntry(
 				sticker,
-				source,
+				items[i],
 				GetStickerGroup(sticker, source),
 				GetStickerType(sticker),
 				IsPlayerSticker(sticker));
@@ -1155,8 +1156,7 @@ public sealed class SkinMenus
 			if (audience.Length > 0 && entry.IsPlayer != (audience == "Players"))
 				continue;
 
-			var value = entry.Sticker;
-			items.Add(new MenuItem(value.Name, (p, s) => PlaceSticker(p, s, value)));
+			items.Add(entry.Item);
 		}
 
 		return items;
@@ -1626,7 +1626,7 @@ public sealed class SkinMenus
 		return slot < 0 ? plugin.Text("menu.set_all") : (slot + 1).ToString(CultureInfo.InvariantCulture);
 	}
 
-	private sealed record StickerMenuEntry(StickerDef Sticker, string Source, string Group, string Type, bool IsPlayer);
+	private sealed record StickerMenuEntry(StickerDef Sticker, MenuItem Item, string Group, string Type, bool IsPlayer);
 
 	private sealed class StickerBrowser
 	{

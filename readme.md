@@ -39,7 +39,7 @@ WeaponSkins is a [CounterStrikeSharp](https://github.com/roflmuffin/CounterStrik
 
 ## Requirements
 
-- **CounterStrikeSharp v1.0.371** or newer.
+- **CounterStrikeSharp v1.0.381** or newer.
 - **MySQL** database.
 - Set `FollowCS2ServerGuidelines` to `false` in `addons/counterstrikesharp/configs/core.json`.
 

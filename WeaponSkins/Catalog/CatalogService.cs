@@ -171,261 +171,240 @@ public sealed class CatalogService
 		using var english = useEnglish ? new ApiClient(EnglishCatalog(config)) : null;
 		var usedEnglish = false;
 
-		Task<JsonDocument> Fetch(string file)
+		async Task Fetch(string name, Func<Stream, CancellationToken, Task> read, CancellationToken token)
 		{
-			return FetchFile(file);
-			async Task<JsonDocument> FetchFile(string name)
+			try
+			{
+				await primary.Fetch(name, read, token);
+				return;
+			}
+			catch (Exception ex) when (!token.IsCancellationRequested)
+			{
+				logger.LogWarning("Item file {File} for {Language} failed: {Error}", name, config.Language, ex.GetBaseException().Message);
+			}
+
+			if (english != null)
 			{
 				try
 				{
-					return await primary.Fetch(name, cancellationToken);
-				}
-				catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-				{
-					logger.LogWarning("Item file {File} for {Language} failed: {Error}", name, config.Language, ex.GetBaseException().Message);
-					if (english != null)
-					{
-						try
-						{
-							var document = await english.Fetch(name, cancellationToken);
-							usedEnglish = true;
-							return document;
-						}
-						catch (Exception englishEx) when (!cancellationToken.IsCancellationRequested)
-						{
-							logger.LogWarning("English item file {File} failed, using the local file: {Error}", name, englishEx.GetBaseException().Message);
-						}
-					}
-
+					await english.Fetch(name, read, token);
 					usedEnglish = true;
-					using var local = new ApiClient(dataDirectory);
-					return await local.Fetch(name, cancellationToken);
+					return;
+				}
+				catch (Exception ex) when (!token.IsCancellationRequested)
+				{
+					logger.LogWarning("English item file {File} failed, using the local file: {Error}", name, ex.GetBaseException().Message);
 				}
 			}
+
+			usedEnglish = true;
+			using var local = new ApiClient(dataDirectory);
+			await local.Fetch(name, read, token);
 		}
 
 		await LoadFrom(Fetch, cancellationToken);
 		return usedEnglish;
 	}
 
-	private Task LoadFrom(ApiClient api, CancellationToken cancellationToken)
+	private Task LoadFrom(ApiClient api, CancellationToken cancellationToken) => LoadFrom(api.Fetch, cancellationToken);
+
+	private delegate Task FetchFile(string file, Func<Stream, CancellationToken, Task> read, CancellationToken token);
+
+	private Task LoadFrom(FetchFile fetch, CancellationToken token)
 	{
-		return LoadFrom(file => api.Fetch(file, cancellationToken), cancellationToken);
+		Task Small(string name, Action<JsonDocument> parse) =>
+			fetch(name, async (stream, ct) => parse(await JsonDocument.ParseAsync(stream, cancellationToken: ct)), token);
+
+		return Task.WhenAll(
+			fetch("skins", ParseSkins, token),
+			fetch("stickers", ParseStickers, token),
+			Small("agents", ParseAgents),
+			Small("music_kits", ParseMusic),
+			Small("collectibles", ParsePins),
+			Small("keychains", ParseCharms));
 	}
 
-	private async Task LoadFrom(Func<string, Task<JsonDocument>> fetch, CancellationToken cancellationToken)
+	private async Task ParseSkins(Stream stream, CancellationToken token)
 	{
-		var skinsTask = fetch("skins");
-		var stickersTask = fetch("stickers");
-		var agentsTask = fetch("agents");
-		var musicTask = fetch("music_kits");
-		var pinsTask = fetch("collectibles");
-		var charmsTask = fetch("keychains");
-		Task<JsonDocument>[] tasks = [skinsTask, stickersTask, agentsTask, musicTask, pinsTask, charmsTask];
-		var disposeFrom = 0;
+		var paints = new Dictionary<int, List<PaintDef>>();
+		var seen = new HashSet<(int, int)>();
+		var weapons = new Dictionary<int, (string Name, string Category)>();
+		var knives = new Dictionary<int, string>();
+		var gloves = new Dictionary<int, string>();
+		var classes = new Dictionary<int, string>();
+		var categoryLabels = new Dictionary<string, string>(StringComparer.Ordinal);
 
-		try
+		await foreach (var row in JsonSerializer.DeserializeAsyncEnumerable<JsonDocument>(stream, cancellationToken: token))
 		{
-			await Task.WhenAll(tasks);
-			disposeFrom = 1;
-			ParseSkins(skinsTask.Result);
-			disposeFrom = 2;
-			ParseStickers(stickersTask.Result);
-			disposeFrom = 3;
-			ParseAgents(agentsTask.Result);
-			disposeFrom = 4;
-			ParseMusic(musicTask.Result);
-			disposeFrom = 5;
-			ParsePins(pinsTask.Result);
-			disposeFrom = 6;
-			ParseCharms(charmsTask.Result);
+			using var item = row ?? throw new JsonException("Null catalog item.");
+			var skin = item.RootElement;
+			if (!skin.TryGetProperty("weapon", out var weapon) || !weapon.TryGetProperty("weapon_id", out var weaponId))
+				continue;
+			if (!skin.TryGetProperty("paint_index", out var paintProp))
+				continue;
+
+			var defIndex = weaponId.GetInt32();
+			if (!int.TryParse(paintProp.GetString(), out var paint) || paint <= 0)
+				continue;
+			if (!seen.Add((defIndex, paint)))
+				continue;
+
+			var weaponName = NormalizeMenuName(weapon.GetProperty("name").GetString());
+			if (weapon.TryGetProperty("id", out var className) && className.GetString() is { Length: > 0 } entityClass)
+				classes[defIndex] = entityClass;
+			var (category, categoryName) = CanonicalCategory(skin.GetProperty("category"));
+			if (categoryName.Length > 0)
+				categoryLabels.TryAdd(category, categoryName);
+			if (defIndex is 9 or 11 or 38 or 40)
+				category = "Snipers";
+
+			var paintName = skin.TryGetProperty("pattern", out var pattern) && pattern.ValueKind == JsonValueKind.Object
+				? pattern.GetProperty("name").GetString() ?? "" : "";
+			if (paintName.Length == 0 && skin.TryGetProperty("name", out var fullName))
+				paintName = fullName.GetString() ?? "";
+			if (skin.TryGetProperty("phase", out var phase) && phase.ValueKind == JsonValueKind.String)
+				paintName = $"{paintName} ({phase.GetString()})";
+
+			var minFloat = skin.TryGetProperty("min_float", out var min) && min.ValueKind == JsonValueKind.Number ? min.GetSingle() : 0f;
+			var maxFloat = skin.TryGetProperty("max_float", out var max) && max.ValueKind == JsonValueKind.Number ? max.GetSingle() : 1f;
+			var legacy = skin.TryGetProperty("legacy_model", out var leg) && leg.ValueKind == JsonValueKind.True;
+			var image = skin.TryGetProperty("image", out var img) && img.ValueKind == JsonValueKind.String ? img.GetString() ?? "" : "";
+
+			if (!paints.TryGetValue(defIndex, out var list))
+				paints[defIndex] = list = [];
+			list.Add(new PaintDef(paint, paintName, minFloat, maxFloat, legacy, image));
+
+			switch (category)
+			{
+				case "Knives":
+					knives[defIndex] = weaponName;
+					break;
+				case "Gloves":
+					gloves[defIndex] = weaponName;
+					break;
+				default:
+					weapons[defIndex] = (weaponName, category);
+					break;
+			}
 		}
-		catch
+
+		var order = new List<string> { "Knives", "Rifles", "Pistols", "SMGs", "Heavy", "Snipers", "Other" };
+		var byCategory = new Dictionary<string, List<WeaponDef>>();
+		foreach (var (defIndex, info) in weapons)
 		{
-			for (var i = disposeFrom; i < tasks.Length; i++)
-			{
-				var task = tasks[i];
-				if (task.Status == TaskStatus.RanToCompletion)
-					task.Result.Dispose();
-			}
-			throw;
+			if (!byCategory.TryGetValue(info.Category, out var list))
+				byCategory[info.Category] = list = [];
+			list.Add(new WeaponDef(defIndex, info.Name, info.Category));
 		}
-	}
 
-	private void ParseSkins(JsonDocument doc)
-	{
-		using (doc)
+		if (knives.Count > 0)
 		{
-			var paints = new Dictionary<int, List<PaintDef>>();
-			var seen = new HashSet<(int, int)>();
-			var weapons = new Dictionary<int, (string Name, string Category)>();
-			var knives = new Dictionary<int, string>();
-			var gloves = new Dictionary<int, string>();
-			var classes = new Dictionary<int, string>();
-			var categoryLabels = new Dictionary<string, string>(StringComparer.Ordinal);
-
-			foreach (var skin in doc.RootElement.EnumerateArray())
-			{
-				if (!skin.TryGetProperty("weapon", out var weapon) || !weapon.TryGetProperty("weapon_id", out var weaponId))
-					continue;
-				if (!skin.TryGetProperty("paint_index", out var paintProp))
-					continue;
-
-				var defIndex = weaponId.GetInt32();
-				if (!int.TryParse(paintProp.GetString(), out var paint) || paint <= 0)
-					continue;
-				if (!seen.Add((defIndex, paint)))
-					continue;
-
-				var weaponName = NormalizeMenuName(weapon.GetProperty("name").GetString());
-				if (weapon.TryGetProperty("id", out var className) && className.GetString() is { Length: > 0 } entityClass)
-					classes[defIndex] = entityClass;
-				var (category, categoryName) = CanonicalCategory(skin.GetProperty("category"));
-				if (categoryName.Length > 0)
-					categoryLabels.TryAdd(category, categoryName);
-				if (defIndex is 9 or 11 or 38 or 40)
-					category = "Snipers";
-
-				var paintName = skin.TryGetProperty("pattern", out var pattern) && pattern.ValueKind == JsonValueKind.Object
-					? pattern.GetProperty("name").GetString() ?? "" : "";
-				if (paintName.Length == 0 && skin.TryGetProperty("name", out var fullName))
-					paintName = fullName.GetString() ?? "";
-				if (skin.TryGetProperty("phase", out var phase) && phase.ValueKind == JsonValueKind.String)
-					paintName = $"{paintName} ({phase.GetString()})";
-
-				var minFloat = skin.TryGetProperty("min_float", out var min) && min.ValueKind == JsonValueKind.Number ? min.GetSingle() : 0f;
-				var maxFloat = skin.TryGetProperty("max_float", out var max) && max.ValueKind == JsonValueKind.Number ? max.GetSingle() : 1f;
-				var legacy = skin.TryGetProperty("legacy_model", out var leg) && leg.ValueKind == JsonValueKind.True;
-				var image = skin.TryGetProperty("image", out var img) && img.ValueKind == JsonValueKind.String ? img.GetString() ?? "" : "";
-
-				if (!paints.TryGetValue(defIndex, out var list))
-					paints[defIndex] = list = [];
-				list.Add(new PaintDef(paint, paintName, minFloat, maxFloat, legacy, image));
-
-				switch (category)
-				{
-					case "Knives":
-						knives[defIndex] = weaponName;
-						break;
-					case "Gloves":
-						gloves[defIndex] = weaponName;
-						break;
-					default:
-						weapons[defIndex] = (weaponName, category);
-						break;
-				}
-			}
-
-			var order = new List<string> { "Knives", "Rifles", "Pistols", "SMGs", "Heavy", "Snipers", "Other" };
-			var byCategory = new Dictionary<string, List<WeaponDef>>();
-			foreach (var (defIndex, info) in weapons)
-			{
-				if (!byCategory.TryGetValue(info.Category, out var list))
-					byCategory[info.Category] = list = [];
-				list.Add(new WeaponDef(defIndex, info.Name, info.Category));
-			}
-
-			if (knives.Count > 0)
-			{
-				var knifeList = new List<WeaponDef>(knives.Count);
-				foreach (var (defIndex, name) in knives)
-					knifeList.Add(new WeaponDef(defIndex, name, "Knives"));
-				byCategory["Knives"] = knifeList;
-			}
-
-			foreach (var list in byCategory.Values)
-				list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
-
-			var names = new Dictionary<int, string>();
-			foreach (var (defIndex, info) in weapons)
-				names[defIndex] = info.Name;
+			var knifeList = new List<WeaponDef>(knives.Count);
 			foreach (var (defIndex, name) in knives)
-				names[defIndex] = name;
-			foreach (var (defIndex, name) in gloves)
-				names[defIndex] = name;
-
-			var index = new Dictionary<(int, int), PaintDef>();
-			foreach (var (defIndex, list) in paints)
-				foreach (var paint in list)
-					index[(defIndex, paint.Paint)] = paint;
-			foreach (var list in paints.Values)
-				CatalogNames.OnePerName(list, paint => paint.Name, paint => paint.Legacy);
-
-			Paints = paints;
-			data.PaintIndex = index;
-			WeaponsByCategory = byCategory;
-			Categories = order.Where(byCategory.ContainsKey).Concat(byCategory.Keys.Where(c => !order.Contains(c)).Order()).ToList();
-			Knives = knives.Select(k => new KnifeDef(k.Key, k.Value)).OrderBy(k => k.Name).ToList();
-			Gloves = gloves.Select(g => new GloveDef(g.Key, g.Value)).OrderBy(g => g.Name).ToList();
-			WeaponNames = names;
-			WeaponClasses = classes;
-			CategoryLabels = categoryLabels;
+				knifeList.Add(new WeaponDef(defIndex, name, "Knives"));
+			byCategory["Knives"] = knifeList;
 		}
+
+		foreach (var list in byCategory.Values)
+			list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
+
+		var names = new Dictionary<int, string>();
+		foreach (var (defIndex, info) in weapons)
+			names[defIndex] = info.Name;
+		foreach (var (defIndex, name) in knives)
+			names[defIndex] = name;
+		foreach (var (defIndex, name) in gloves)
+			names[defIndex] = name;
+
+		var index = new Dictionary<(int, int), PaintDef>();
+		foreach (var (defIndex, list) in paints)
+			foreach (var paint in list)
+				index[(defIndex, paint.Paint)] = paint;
+		foreach (var list in paints.Values)
+			CatalogNames.OnePerName(list, paint => paint.Name, paint => paint.Legacy);
+
+		Paints = paints;
+		data.PaintIndex = index;
+		WeaponsByCategory = byCategory;
+		Categories = order.Where(byCategory.ContainsKey).Concat(byCategory.Keys.Where(c => !order.Contains(c)).Order()).ToList();
+		Knives = knives.Select(k => new KnifeDef(k.Key, k.Value)).OrderBy(k => k.Name).ToList();
+		Gloves = gloves.Select(g => new GloveDef(g.Key, g.Value)).OrderBy(g => g.Name).ToList();
+		WeaponNames = names;
+		WeaponClasses = classes;
+		CategoryLabels = categoryLabels;
 	}
 
-	private void ParseStickers(JsonDocument doc)
+	private async Task ParseStickers(Stream stream, CancellationToken token)
 	{
-		using (doc)
+		var strings = new HashSet<string>(StringComparer.Ordinal);
+		string Share(string value)
 		{
-			var stickers = new List<StickerDef>();
-			var names = new Dictionary<int, string>();
+			if (strings.TryGetValue(value, out var existing))
+				return existing;
+			strings.Add(value);
+			return value;
+		}
 
-			foreach (var sticker in doc.RootElement.EnumerateArray())
+		var stickers = new List<StickerDef>(12000);
+		var names = new Dictionary<int, string>(12000);
+
+		await foreach (var row in JsonSerializer.DeserializeAsyncEnumerable<JsonDocument>(stream, cancellationToken: token))
+		{
+			using var item = row ?? throw new JsonException("Null catalog item.");
+			var sticker = item.RootElement;
+			if (!sticker.TryGetProperty("def_index", out var def) || !int.TryParse(def.GetString(), out var id))
+				continue;
+
+			var name = CatalogNames.ItemName(sticker);
+
+			var tournamentEvent = ReadString(sticker, "tournament_event");
+			var tournamentPlayer = ReadString(sticker, "tournament_player");
+			var tournamentKey = "";
+			var tournamentId = 0;
+			if (sticker.TryGetProperty("tournament", out var tournament) && tournament.ValueKind == JsonValueKind.Object)
 			{
-				if (!sticker.TryGetProperty("def_index", out var def) || !int.TryParse(def.GetString(), out var id))
-					continue;
-
-				var name = CatalogNames.ItemName(sticker);
-
-				var tournamentEvent = ReadString(sticker, "tournament_event");
-				var tournamentPlayer = ReadString(sticker, "tournament_player");
-				var tournamentKey = "";
-				var tournamentId = 0;
-				if (sticker.TryGetProperty("tournament", out var tournament) && tournament.ValueKind == JsonValueKind.Object)
-				{
-					tournamentKey = CatalogNames.StickerTournamentKey(tournament);
-					if (tournament.TryGetProperty("id", out var tournamentNumber) && tournamentNumber.ValueKind == JsonValueKind.Number)
-						tournamentNumber.TryGetInt32(out tournamentId);
-					if (tournamentEvent.Length == 0)
-						tournamentEvent = ReadString(tournament, "name");
-					if (tournamentEvent.Length == 0)
-						tournamentEvent = ReadString(tournament, "event");
-					if (tournamentPlayer.Length == 0)
-						tournamentPlayer = ReadString(tournament, "player");
-				}
-
-				if (tournamentPlayer.Length == 0 &&
-					sticker.TryGetProperty("player", out var player) && player.ValueKind == JsonValueKind.Object)
-					tournamentPlayer = ReadString(player, "name");
-
-				var kind = ReadString(sticker, "type");
-				var capsule = ReadString(sticker, "capsule");
-				var crateId = "";
-				if (sticker.TryGetProperty("crates", out var crates) && crates.ValueKind == JsonValueKind.Array)
-				{
-					foreach (var crate in crates.EnumerateArray())
-					{
-						if (crate.ValueKind != JsonValueKind.Object)
-							continue;
-						if (capsule.Length == 0)
-							capsule = ReadString(crate, "name");
-						crateId = ReadString(crate, "id");
-						break;
-					}
-				}
-
-				var sourceKey = sticker.TryGetProperty("original", out var original) && original.ValueKind == JsonValueKind.Object
-					? ReadString(original, "image_inventory") : "";
-				stickers.Add(new StickerDef(id, name, tournamentEvent, tournamentPlayer, capsule, kind,
-					ReadString(sticker, "effect"), sourceKey, crateId, tournamentKey, tournamentId));
-				names[id] = name;
+				tournamentKey = CatalogNames.StickerTournamentKey(tournament);
+				if (tournament.TryGetProperty("id", out var tournamentNumber) && tournamentNumber.ValueKind == JsonValueKind.Number)
+					tournamentNumber.TryGetInt32(out tournamentId);
+				if (tournamentEvent.Length == 0)
+					tournamentEvent = ReadString(tournament, "name");
+				if (tournamentEvent.Length == 0)
+					tournamentEvent = ReadString(tournament, "event");
+				if (tournamentPlayer.Length == 0)
+					tournamentPlayer = ReadString(tournament, "player");
 			}
 
-			NameNewMajors(stickers);
-			stickers.Sort((a, b) => a.Id.CompareTo(b.Id));
-			Stickers = stickers;
-			StickerNames = names;
+			if (tournamentPlayer.Length == 0 &&
+				sticker.TryGetProperty("player", out var player) && player.ValueKind == JsonValueKind.Object)
+				tournamentPlayer = ReadString(player, "name");
+
+			var kind = ReadString(sticker, "type");
+			var capsule = ReadString(sticker, "capsule");
+			var crateId = "";
+			if (sticker.TryGetProperty("crates", out var crates) && crates.ValueKind == JsonValueKind.Array)
+			{
+				foreach (var crate in crates.EnumerateArray())
+				{
+					if (crate.ValueKind != JsonValueKind.Object)
+						continue;
+					if (capsule.Length == 0)
+						capsule = ReadString(crate, "name");
+					crateId = ReadString(crate, "id");
+					break;
+				}
+			}
+
+			var sourceKey = sticker.TryGetProperty("original", out var original) && original.ValueKind == JsonValueKind.Object
+				? ReadString(original, "image_inventory") : "";
+			stickers.Add(new StickerDef(id, name, Share(tournamentEvent), Share(tournamentPlayer), Share(capsule), Share(kind),
+				Share(ReadString(sticker, "effect")), sourceKey, Share(crateId), Share(tournamentKey), tournamentId));
+			names[id] = name;
 		}
+
+		NameNewMajors(stickers);
+		stickers.Sort((a, b) => a.Id.CompareTo(b.Id));
+		Stickers = stickers;
+		StickerNames = names;
 	}
 
 	private static void NameNewMajors(List<StickerDef> stickers)

@@ -53,21 +53,14 @@ public sealed class CatalogService : IDisposable
 
 	public async Task LoadAsync(CancellationToken cancellationToken)
 	{
-		using var skins = await Fetch("skins", cancellationToken);
-		using var agents = await Fetch("agents", cancellationToken);
-		using var music = await Fetch("music_kits", cancellationToken);
-		using var pins = await Fetch("collectibles", cancellationToken);
-		using var stickers = await Fetch("stickers", cancellationToken);
-		using var charms = await Fetch("keychains", cancellationToken);
-
-        LoadWeaponImages();
-        ParseSkins(skins.RootElement);
-        ParseAgents(agents.RootElement);
-        ParseMusic(music.RootElement);
-        ParsePins(pins.RootElement);
-        ParseStickers(stickers.RootElement);
-        ParseCharms(charms.RootElement);
-    }
+		LoadWeaponImages();
+		await Fetch("skins", ParseSkins, cancellationToken);
+		await Fetch("agents", ParseAgents, cancellationToken);
+		await Fetch("music_kits", ParseMusic, cancellationToken);
+		await Fetch("collectibles", ParsePins, cancellationToken);
+		await Fetch("stickers", ParseStickers, cancellationToken);
+		await Fetch("keychains", ParseCharms, cancellationToken);
+	}
 
     private IReadOnlyDictionary<int, List<PaintDef>> allPaints = new Dictionary<int, List<PaintDef>>();
 
@@ -135,7 +128,25 @@ public sealed class CatalogService : IDisposable
 
     public string WeaponName(int defIndex) => WeaponNames.TryGetValue(defIndex, out var name) ? name : $"#{defIndex}";
 
-	private async Task<JsonDocument> Fetch(string name, CancellationToken cancellationToken)
+	private Task Fetch(string name, Action<JsonElement> parse, CancellationToken token)
+	{
+		return Fetch(name, async (stream, ct) =>
+		{
+			using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+			if (document.RootElement.ValueKind != JsonValueKind.Array)
+				throw new JsonException($"The {name} catalog must be an array.");
+			foreach (var item in document.RootElement.EnumerateArray())
+			{
+				if (item.ValueKind != JsonValueKind.Object)
+					throw new JsonException($"The {name} catalog contains a non-object item.");
+				if (name != "agents")
+					ValidateStringField(item, "def_index");
+			}
+			parse(document.RootElement);
+		}, token);
+	}
+
+	private async Task Fetch(string name, Func<Stream, CancellationToken, Task> read, CancellationToken cancellationToken)
 	{
 		var path = Path.Combine(cacheDirectory, CacheKey(language.ToLowerInvariant()), $"{name}.json");
 		var englishPath = Path.Combine(cacheDirectory, CacheKey("en"), $"{name}.json");
@@ -144,31 +155,30 @@ public sealed class CatalogService : IDisposable
 			? new[] { (Url: $"{baseUrl}/{name}.json", Path: path) }
 			: new[] { (Url: $"{baseUrl}/{name}.json", Path: path), (Url: $"{englishBaseUrl}/{name}.json", Path: englishPath) })
 		{
-			JsonDocument? downloaded = null;
 			try
 			{
-				var bytes = await http.GetByteArrayAsync(source.Url, cancellationToken);
-				downloaded = ParseCatalog(name, bytes);
-				await SaveCacheAsync(source.Path, bytes, cancellationToken);
-				return downloaded;
+				using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+				deadline.CancelAfter(http.Timeout);
+				using var response = await http.GetAsync(source.Url, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+				response.EnsureSuccessStatusCode();
+				await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
+				await using var cache = new CatalogCacheStream(input, source.Path);
+				await read(cache, deadline.Token);
+				deadline.Token.ThrowIfCancellationRequested();
+				cache.Commit();
+				return;
 			}
-			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-			{
-				downloaded?.Dispose();
-				throw;
-			}
-			catch (Exception ex)
-			{
-				downloaded?.Dispose();
-				errors.Add(ex);
-			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+			catch (Exception ex) { errors.Add(ex); }
 		}
 
 		foreach (var localPath in new[] { path, englishPath, Path.Combine(fallbackDirectory, $"{name}.json") }.Distinct(StringComparer.Ordinal))
 		{
 			try
 			{
-				return ParseCatalog(name, await File.ReadAllBytesAsync(localPath, cancellationToken));
+				await using var input = File.OpenRead(localPath);
+				await read(input, cancellationToken);
+				return;
 			}
 			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
 			catch (Exception ex) { errors.Add(ex); }
@@ -177,58 +187,6 @@ public sealed class CatalogService : IDisposable
 	}
 
 	private static string CacheKey(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
-
-	private static async Task SaveCacheAsync(string path, byte[] bytes, CancellationToken cancellationToken)
-	{
-		var temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-		try
-		{
-			Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-			await File.WriteAllBytesAsync(temporaryPath, bytes, cancellationToken);
-			cancellationToken.ThrowIfCancellationRequested();
-			File.Move(temporaryPath, path, overwrite: true);
-		}
-		catch (IOException) { /* Keep the downloaded catalog if caching fails. */ }
-		catch (UnauthorizedAccessException) { }
-		finally
-		{
-			try { File.Delete(temporaryPath); }
-			catch (IOException) { }
-			catch (UnauthorizedAccessException) { }
-		}
-	}
-
-	private static JsonDocument ParseCatalog(string name, byte[] bytes)
-	{
-		var document = JsonDocument.Parse(bytes);
-		try
-		{
-			if (document.RootElement.ValueKind != JsonValueKind.Array)
-				throw new JsonException($"The {name} catalog must be an array.");
-			foreach (var item in document.RootElement.EnumerateArray())
-			{
-				if (item.ValueKind != JsonValueKind.Object)
-					throw new JsonException($"The {name} catalog contains a non-object item.");
-				if (name == "skins")
-				{
-					if (!item.TryGetProperty("category", out var category) || category.ValueKind != JsonValueKind.Object ||
-						!item.TryGetProperty("weapon", out var weapon) || weapon.ValueKind != JsonValueKind.Object ||
-						!weapon.TryGetProperty("weapon_id", out var id) || id.ValueKind != JsonValueKind.Number || !id.TryGetInt32(out _))
-						throw new JsonException("A skin is missing its category or numeric weapon ID.");
-					ValidateStringField(item, "paint_index");
-					ReadWearRange(item);
-				}
-				else if (name is "music_kits" or "collectibles" or "stickers" or "keychains")
-					ValidateStringField(item, "def_index");
-			}
-			return document;
-		}
-		catch
-		{
-			document.Dispose();
-			throw;
-		}
-	}
 
 	private static void ValidateStringField(JsonElement item, string name)
 	{
@@ -252,13 +210,10 @@ public sealed class CatalogService : IDisposable
 		return (minimum, maximum);
 	}
 
-    private void ParseSkins(JsonElement root)
+    private async Task ParseSkins(Stream stream, CancellationToken token)
     {
-        MenuCategories = root.EnumerateArray().Select(x => CanonicalCategory(x.GetProperty("category")) switch {
-            "Knives" => "Knifes", "SMGs" => "SMG", "Other" => "Pistols", var name => name
-        }).Distinct().ToArray();
-        MenuWeaponOrder = root.EnumerateArray().Select(x => x.GetProperty("weapon").GetProperty("weapon_id").GetInt32())
-            .Distinct().Select((def, index) => (def, index)).ToDictionary(x => x.def, x => x.index);
+        var categories = new List<string>();
+        var weaponOrder = new Dictionary<int, int>();
         var weaponImages = WeaponImages.ToDictionary();
         var paints = new Dictionary<int, List<PaintDef>>();
         var seen = new HashSet<(int, int)>();
@@ -268,14 +223,26 @@ public sealed class CatalogService : IDisposable
         var gloves = new Dictionary<int, string>();
         var teams = new Dictionary<int, TeamTarget>();
 
-        foreach (var skin in root.EnumerateArray())
+        await foreach (var row in JsonSerializer.DeserializeAsyncEnumerable<JsonDocument>(stream, cancellationToken: token))
         {
-            if (!skin.TryGetProperty("weapon", out var weapon) || !weapon.TryGetProperty("weapon_id", out var weaponId))
-                continue;
+            using var item = row ?? throw new JsonException("Null skin.");
+            var skin = item.RootElement;
+            if (skin.ValueKind != JsonValueKind.Object ||
+                !skin.TryGetProperty("category", out var categoryObj) || categoryObj.ValueKind != JsonValueKind.Object ||
+                !skin.TryGetProperty("weapon", out var weapon) || weapon.ValueKind != JsonValueKind.Object ||
+                !weapon.TryGetProperty("weapon_id", out var id) || id.ValueKind != JsonValueKind.Number || !id.TryGetInt32(out var defIndex))
+                throw new JsonException("A skin is missing its category or numeric weapon ID.");
+            ValidateStringField(skin, "paint_index");
+            var (minFloat, maxFloat) = ReadWearRange(skin);
+            var category = CanonicalCategory(categoryObj);
+            var menuCategory = category switch {
+                "Knives" => "Knifes", "SMGs" => "SMG", "Other" => "Pistols", _ => category
+            };
+            if (!categories.Contains(menuCategory)) categories.Add(menuCategory);
+            weaponOrder.TryAdd(defIndex, weaponOrder.Count);
             if (!skin.TryGetProperty("paint_index", out var paintProp))
                 continue;
 
-            var defIndex = weaponId.GetInt32();
             var vanillaKnife = ReadString(skin, "id").StartsWith("skin-vanilla-weapon_", StringComparison.Ordinal);
             var paint = 0;
             if ((!vanillaKnife && (!int.TryParse(paintProp.GetString(), out paint) || paint <= 0)) || !seen.Add((defIndex, paint)))
@@ -283,8 +250,6 @@ public sealed class CatalogService : IDisposable
             if (vanillaKnife || !weaponImages.ContainsKey(defIndex)) weaponImages[defIndex] = ReadString(skin, "image");
 
             var weaponName = NormalizeMenuName(ReadString(weapon, "name"));
-            var category = skin.TryGetProperty("category", out var categoryObj) && categoryObj.ValueKind == JsonValueKind.Object
-                ? CanonicalCategory(categoryObj) : "Other";
             if (defIndex is 9 or 11 or 38 or 40)
                 category = "Snipers";
 
@@ -296,7 +261,6 @@ public sealed class CatalogService : IDisposable
             if (skin.TryGetProperty("phase", out var phase) && phase.ValueKind == JsonValueKind.String)
                 paintName = $"{paintName} ({phase.GetString()})";
 
-            var (minFloat, maxFloat) = ReadWearRange(skin);
             var image = ReadString(skin, "image");
 
             // Skip the team choice for weapons available to one team.
@@ -349,6 +313,8 @@ public sealed class CatalogService : IDisposable
         allPaints = paints.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
         foreach (var (defIndex, list) in paints)
             CatalogNames.OnePerName(list, item => item.Name, item => legacy.Contains((defIndex, item.Paint)));
+        MenuCategories = categories.ToArray();
+        MenuWeaponOrder = weaponOrder;
         WeaponImages = weaponImages;
 
         var order = new[] { "Rifles", "Pistols", "SMGs", "Heavy", "Snipers", "Other" };
@@ -433,11 +399,16 @@ public sealed class CatalogService : IDisposable
         Pins = list.OrderBy(item => item.Name).ToList();
     }
 
-    private void ParseStickers(JsonElement root)
+    private async Task ParseStickers(Stream stream, CancellationToken token)
     {
-        var list = new List<StickerDef>();
-        foreach (var item in root.EnumerateArray())
+        var list = new List<StickerDef>(12000);
+        await foreach (var row in JsonSerializer.DeserializeAsyncEnumerable<JsonDocument>(stream, cancellationToken: token))
         {
+            using var document = row ?? throw new JsonException("Null sticker.");
+            var item = document.RootElement;
+            if (item.ValueKind != JsonValueKind.Object)
+                throw new JsonException("Invalid sticker.");
+            ValidateStringField(item, "def_index");
             if (!item.TryGetProperty("def_index", out var def) || !int.TryParse(def.GetString(), out var id))
                 continue;
             var name = CatalogNames.ItemName(item);

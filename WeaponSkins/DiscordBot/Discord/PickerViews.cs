@@ -73,20 +73,38 @@ public sealed partial class PickerService
 
     private readonly ConcurrentDictionary<string, List<Choice>> catalogueChoices = new();
 
-    private List<Choice> Choices(Session s)
+    private IEnumerable<Choice> Choices(Session s)
     {
         var key = $"{s.Stage}|{s.Category}|{s.DefIndex}|{s.Team}|{s.Filter}";
-        if (s.CacheKey == key) return s.Cached;
         // Share the full catalog; keep search results per menu.
         var catalogueKey = s.Stage switch {
             Stage.Weapons => $"weapons|{s.Category}|{s.Team}", Stage.Paints => $"paints|{s.DefIndex}",
             Stage.Agents => $"agents|{s.Team}", _ => s.Stage.ToString()
         };
         var items = catalogueChoices.GetOrAdd(catalogueKey, _ => BuildChoices(s));
-        s.CacheKey = key;
-        s.Cached = s.Filter.Length == 0 ? items : items.Where(x =>
-            x.Label.Contains(s.Filter, StringComparison.OrdinalIgnoreCase) || x.Value == s.Filter).ToList();
-        return s.Cached;
+        if (s.Filter.Length == 0)
+        {
+            s.Matches = null;
+            s.MatchCount = items.Count;
+            return items;
+        }
+        if (s.CacheKey != key || s.Matches == null)
+        {
+            var matches = new System.Collections.BitArray(items.Count);
+            int count = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var x = items[i];
+                if (!x.Label.Contains(s.Filter, StringComparison.OrdinalIgnoreCase) && x.Value != s.Filter) continue;
+                matches[i] = true;
+                count++;
+            }
+            s.CacheKey = key;
+            s.MatchCount = count;
+            s.Matches = matches;
+        }
+        var filter = s.Matches;
+        return items.Where((_, i) => filter[i]);
     }
 
     private List<Choice> BuildChoices(Session s)
@@ -99,14 +117,14 @@ public sealed partial class PickerService
                 .Where(x => s.Team == TeamTarget.Both || x.Team == TeamTarget.Both || x.Team == s.Team)
                 .OrderBy(x => catalog.MenuWeaponOrder.GetValueOrDefault(x.DefIndex)).Select(x => new Choice(x.DefIndex.ToString(), x.Name)),
             Stage.Paints => (catalog.Paints.GetValueOrDefault(s.DefIndex) ?? []).Select(x => new Choice(x.Paint.ToString(),
-                string.IsNullOrEmpty(x.DisplayName) ? catalog.WeaponName(s.DefIndex) + " | " + x.Name : x.DisplayName, x.Image, x.RarityColor)),
+                string.IsNullOrEmpty(x.DisplayName) ? catalog.WeaponName(s.DefIndex) + " | " + x.Name : x.DisplayName, x.RarityColor)),
             Stage.Agents => (s.Team == TeamTarget.CounterTerrorist ? catalog.AgentsCT : catalog.AgentsT)
                 // Use indexes to stay within Discord's 100-character value limit.
-                .Select((x, i) => new Choice("agent_" + i, string.IsNullOrEmpty(x.DisplayName) ? x.Name : x.DisplayName, x.Image, x.RarityColor)),
-            Stage.Music => catalog.MusicKits.Select(x => new Choice(x.Id.ToString(), x.Name, x.Image)),
-            Stage.Pins => catalog.Pins.Select(x => new Choice(x.Id.ToString(), x.Name, x.Image)),
+                .Select((x, i) => new Choice("agent_" + i, string.IsNullOrEmpty(x.DisplayName) ? x.Name : x.DisplayName, x.RarityColor)),
+            Stage.Music => catalog.MusicKits.Select(x => new Choice(x.Id.ToString(), x.Name)),
+            Stage.Pins => catalog.Pins.Select(x => new Choice(x.Id.ToString(), x.Name)),
             Stage.Slots => Enumerable.Range(1, StickerSlots).Select(x => new Choice(x.ToString(), T("menu.sticker_slot", x))).Append(new Choice("all", T("menu.set_all"))),
-            Stage.Stickers => catalog.Stickers.Select(x => new Choice(x.Id.ToString(), x.Name, x.Image)),
+            Stage.Stickers => catalog.Stickers.Select(x => new Choice(x.Id.ToString(), x.Name)),
             _ => []
         };
         return items.ToList();
@@ -136,7 +154,7 @@ public sealed partial class PickerService
             return new(Embed(PaintName(s), text, s.Paint?.RarityColor ?? "#ffffff", s.Paint?.Image ?? ""), components.Build());
         }
         var choices = Choices(s);
-        int pages = Math.Max(1, (choices.Count + PageSize - 1) / PageSize);
+        int pages = Math.Max(1, (s.MatchCount + PageSize - 1) / PageSize);
         s.Page = Math.Clamp(s.Page, 0, pages - 1);
         if (s.Stage == Stage.Paints)
         {
@@ -157,7 +175,7 @@ public sealed partial class PickerService
             }
             Button(components, s, "cancel", T("discord.back"), ButtonStyle.Danger, ":back:");
         }
-        if (choices.Count > 0)
+        if (s.MatchCount > 0)
         {
             var placeholder = s.Stage switch {
                 Stage.Weapons => T("discord.weapon_placeholder", CategoryLabel(s.Category)), Stage.Paints => T("discord.skin_placeholder"),
@@ -173,14 +191,14 @@ public sealed partial class PickerService
             var hasButtons = s.Stage != Stage.Weapons || s.Category is "Knifes" or "Gloves";
             components.WithSelectMenu(menu, row: hasButtons ? 1 : 0);
         }
-        if (s.Stage == Stage.Weapons && choices.Count > 0) return new(null, components.Build());
+        if (s.Stage == Stage.Weapons && s.MatchCount > 0) return new(null, components.Build());
         if (s.Stage == Stage.Paints)
             return new(Embed((s.Kind is ItemKind.Knife or ItemKind.Glove ? "★ " : "") + catalog.WeaponName(s.DefIndex), T("discord.choose_skin_prompt"), image: s.Kind == ItemKind.Glove ? "" : catalog.WeaponImages.GetValueOrDefault(s.DefIndex, "")), components.Build());
         var title = s.Stage switch {
             Stage.Agents => T("menu.agents") + " — " + (s.Team == TeamTarget.CounterTerrorist ? "CT" : "T"),
             Stage.Stickers => catalog.WeaponName(s.DefIndex) + " — " + T("menu.stickers"), _ => StageLabel(s)
         };
-        var description = (choices.Count == 0 ? T("discord.no_matches") : T("discord.click_select")) + "\n> " + T("discord.page", s.Page + 1, pages);
+        var description = (s.MatchCount == 0 ? T("discord.no_matches") : T("discord.click_select")) + "\n> " + T("discord.page", s.Page + 1, pages);
         return new(Embed(title, "> " + description), components.Build());
     }
 

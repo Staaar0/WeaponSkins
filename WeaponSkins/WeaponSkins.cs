@@ -5,18 +5,19 @@ using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Entities;
 using CounterStrikeSharp.API.Core.Attributes;
 using CounterStrikeSharp.API.Modules.Extensions;
+using CounterStrikeSharp.API.Modules.Timers;
 using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace WeaponSkins;
 
-[MinimumApiVersion(371)]
+[MinimumApiVersion(381)]
 public sealed class WeaponSkins : BasePlugin, IPluginConfig<SkinsConfig>
 {
     public static WeaponSkins? Instance { get; private set; }
 	public override string ModuleName => "WeaponSkins";
 	public override string ModuleAuthor => "✪ Stαr";
-	public override string ModuleVersion => "1.2.4";
+	public override string ModuleVersion => "1.2.5";
 	public override string ModuleDescription => "Gives players full control over how their loadout looks";
 
 	public SkinsConfig Config { get; set; } = new();
@@ -233,6 +234,8 @@ public sealed class WeaponSkins : BasePlugin, IPluginConfig<SkinsConfig>
 
 		if (Db.Configured && !string.IsNullOrWhiteSpace(Config.Api.BaseUrl))
 			catalogTask = Task.Run(() => RefreshCatalog(LifetimeToken));
+
+		StartupBanner.Show(this);
 	}
 
 	public override void OnAllPluginsLoaded(bool hotReload)
@@ -593,6 +596,25 @@ public sealed class WeaponSkins : BasePlugin, IPluginConfig<SkinsConfig>
 				LogDatabaseError(ex);
 			}
 		}
+	}
+
+	public new void AddTimer(float interval, Action callback, TimerFlags? flags = null)
+	{
+		if (flags == TimerFlags.REPEAT)
+		{
+			base.AddTimer(interval, callback, flags);
+			return;
+		}
+
+		CounterStrikeSharp.API.Modules.Timers.Timer? timer = null;
+		Action once = null!;
+		once = () =>
+		{
+			FunctionReference.Remove(FunctionReference.Create(once).Identifier);
+			Timers.Remove(timer!);
+			callback();
+		};
+		timer = base.AddTimer(interval, once, flags);
 	}
 
 	public void Save(Task task)

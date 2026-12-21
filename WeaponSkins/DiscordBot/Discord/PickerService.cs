@@ -28,9 +28,10 @@ public sealed partial class PickerService
         public DateTimeOffset Expires = DateTimeOffset.UtcNow.AddMinutes(30);
         public readonly SemaphoreSlim Gate = new(1, 1);
         public string CacheKey = "";
-        public List<Choice> Cached = [];
+        public System.Collections.BitArray? Matches;
+        public int MatchCount;
     }
-    private sealed record Choice(string Value, string Label, string Image = "", string Rarity = "");
+    private sealed record Choice(string Value, string Label, string Rarity = "");
     public const int StickerSlots = WeaponSkinsDatabase.ManagedStickerSlots;
     private const int PageSize = 23;
     private readonly CatalogService catalog;

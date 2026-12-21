@@ -117,7 +117,7 @@ public sealed partial class BotApp
 			{
 				GatewayIntents = GatewayIntents.Guilds | GatewayIntents.GuildMessages | GatewayIntents.MessageContent,
 				LogGatewayIntentWarnings = false,
-				MessageCacheSize = 20
+				MessageCacheSize = 0
 			});
 
 			client.Log += OnLog;
